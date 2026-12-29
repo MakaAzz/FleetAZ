@@ -1,6 +1,7 @@
 import os
 import io
 import csv
+import time
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -18,6 +19,16 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 # 7 for weekly Bolt/Yango reports, or set to 1 in Render for daily reports
 REPORT_DAYS = int(os.getenv("REPORT_DAYS", "7"))
 
+# Free trial length in days before requiring payment
+TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "7"))
+
+# Comma-separated Park IDs of paying clients (set in Render -> Environment Variables)
+APPROVED_USERS = {
+    uid.strip()
+    for uid in os.getenv("APPROVED_USERS", "").split(",")
+    if uid.strip()
+}
+
 # Set your real card details in Render -> Environment Variables as PAYMENT_INFO
 PAYMENT_INFO = os.getenv(
     "PAYMENT_INFO",
@@ -31,6 +42,7 @@ SUPPORT_INFO = os.getenv(
 )
 
 USER_REPORTS = {}
+TRIAL_START = {}  # Stores {chat_id: first_seen_timestamp}
 
 COLUMN_ALIASES = {
     "driver": [
@@ -94,6 +106,15 @@ def start_health_server():
     port = int(os.getenv("PORT", "10000"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     server.serve_forever()
+
+
+def has_access(chat_id: int) -> bool:
+    if str(chat_id) in APPROVED_USERS:
+        return True
+    now = time.time()
+    first_seen = TRIAL_START.setdefault(chat_id, now)
+    days_used = (now - first_seen) / 86400
+    return days_used <= TRIAL_DAYS
 
 
 def clean_float(val) -> float:
@@ -234,6 +255,8 @@ def get_support_text(chat_id: int) -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    TRIAL_START.setdefault(chat_id, time.time())
     await update.message.reply_text(
         "👋 *FleetAZ-a xoş gəlmisiniz!*\n\n"
         "Bolt və ya Yango sürücü hesabatını (`.csv` faylı) bura göndərin.\n"
@@ -241,6 +264,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• 🏆 *Ən yaxşı* və ⚠️ *ən zəif* sürücü reytinqi\n"
         "• 📅 Hər sürücünün *günlük qazanc / itkisi* (AZN/gün)\n"
         "• 📊 *0–100 effektivlik balı*\n\n"
+        f"🎁 İlk *{TRIAL_DAYS} gün pulsuz sınaq* aktivdir.\n"
         "Başlamaq üçün aşağıdakı düymələrdən birini sıxın:",
         parse_mode="Markdown",
         reply_markup=build_start_keyboard(),
@@ -270,7 +294,7 @@ async def pricing(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     await update.message.reply_text(
         "💎 *FleetAZ Tarif Planları*\n\n"
-        "• *Sınaq (Trial):* 7 gün PULSUZ\n"
+        f"• *Sınaq (Trial):* {TRIAL_DAYS} gün PULSUZ\n"
         "• *Start (30 maşına qədər):* *50 AZN / ay*\n"
         "• *Park Pro (31–100 maşın):* *90 AZN / ay*\n"
         "• *Enterprise (100+ maşın):* *150+ AZN / ay*\n\n"
@@ -295,6 +319,21 @@ async def send_sample(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    if not has_access(chat_id):
+        await update.message.reply_text(
+            f"⏳ *{TRIAL_DAYS} günlük pulsuz sınaq müddətiniz başa çatıb.*\n\n"
+            "Botdan istifadəyə davam etmək üçün ödəniş edin və çeki bizə göndərin:\n\n"
+            f"💳 *Ödəniş üsulu (Kartdan-karta):*\n`{PAYMENT_INFO}`\n\n"
+            f"🆔 Sizin Park ID: `{chat_id}`",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("💎 Tariflər", callback_data="show_pricing")],
+                [InlineKeyboardButton("📞 Dəstək / Çek göndər", callback_data="show_support")],
+            ]),
+        )
+        return
+
     doc = update.message.document
     if not doc or not doc.file_name.lower().endswith(".csv"):
         await update.message.reply_text(
@@ -311,7 +350,6 @@ async def handle_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(error, parse_mode="Markdown")
         return
 
-    chat_id = update.effective_chat.id
     USER_REPORTS[chat_id] = result
 
     drivers = result["drivers"]
@@ -375,7 +413,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "show_pricing":
         await query.message.reply_text(
             "💎 *FleetAZ Tarif Planları*\n\n"
-            "• *Sınaq (Trial):* 7 gün PULSUZ\n"
+            f"• *Sınaq (Trial):* {TRIAL_DAYS} gün PULSUZ\n"
             "• *Start (30 maşına qədər):* *50 AZN / ay*\n"
             "• *Park Pro (31–100 maşın):* *90 AZN / ay*\n"
             "• *Enterprise (100+ maşın):* *150+ AZN / ay*\n\n"
